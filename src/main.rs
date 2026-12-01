@@ -187,6 +187,10 @@ struct App {
     lyric_requests: Sender<lyrics::Request>,
     /// Lagu yang liriknya terakhir diminta.
     lyric_key: String,
+    lyric_duration: f64,
+    /// Lagu baru yang menunggu 1 detik sebelum liriknya dicari.
+    pending_key: String,
+    pending_since: Instant,
     offline: bool,
     page: usize,
     /// Halaman asal dan arah selama animasi geser halaman.
@@ -341,6 +345,9 @@ fn main() -> Result<()> {
             lyrics: lyrics_shared,
             lyric_requests,
             lyric_key: String::new(),
+            lyric_duration: 0.0,
+            pending_key: String::new(),
+            pending_since: Instant::now(),
             offline: read_setting("LyricsOffline").is_some_and(|v| v != 0),
             page: read_setting("Page").map(|v| v as usize % draw::PAGE_COUNT).unwrap_or(draw::PAGE_MUSIC),
             page_transition: None,
@@ -568,10 +575,23 @@ impl App {
             return lines;
         }
         let key = track_key(media);
+        let shared = self.lyrics.lock().unwrap().clone();
         if key != self.lyric_key {
+            // Pemutar sering mengirim judul baru sebelum durasinya: tunggu 1 detik agar pencarian
+            // tidak memakai durasi lagu sebelumnya (durasi salah = lirik yang cocok ditolak).
+            if key != self.pending_key {
+                self.pending_key = key.clone();
+                self.pending_since = Instant::now();
+            }
+            if self.pending_since.elapsed().as_secs_f32() >= 1.0 {
+                self.request_lyrics(media, false);
+            }
+        } else if (media.duration_secs() - self.lyric_duration).abs() > 2.0
+            && !(shared.key == key && matches!(shared.state, lyrics::State::Found(_)))
+        {
+            // Durasi baru tiba setelah pencarian dengan durasi lama gagal: cari lagi.
             self.request_lyrics(media, false);
         }
-        let shared = self.lyrics.lock().unwrap().clone();
         let state = if shared.key == key { shared.state } else { lyrics::State::Searching };
         match state {
             lyrics::State::Idle | lyrics::State::Searching => lines.current = "Mencari lirik…".into(),
@@ -604,6 +624,7 @@ impl App {
 
     fn request_lyrics(&mut self, media: &MediaState, refresh: bool) {
         self.lyric_key = track_key(media);
+        self.lyric_duration = media.duration_secs();
         let _ = self.lyric_requests.send(lyrics::Request {
             key: self.lyric_key.clone(),
             title: media.title.clone(),

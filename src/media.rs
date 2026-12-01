@@ -99,7 +99,41 @@ fn current(manager: Option<&Manager>, manual: Option<&String>) -> Option<Session
             return chosen;
         }
     }
-    manager.GetCurrentSession().ok()
+    let current = manager.GetCurrentSession().ok();
+    if current.as_ref().is_some_and(is_playing) {
+        return current;
+    }
+    // Windows kadang tetap menunjuk sesi yang dijeda (mis. tab browser) padahal pemutar lain sedang main.
+    let all: Vec<Session> = manager.GetSessions().map(|s| s.into_iter().collect()).unwrap_or_default();
+    all.iter().find(|s| is_playing(s)).cloned().or(current).or_else(|| all.into_iter().next())
+}
+
+fn is_playing(session: &Session) -> bool {
+    session.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).is_ok_and(|s| s == Status::Playing)
+}
+
+/// Spotify dkk. tidak selalu memperbarui timeline saat dijeda/dilanjutkan, jadi waktu jeda ikut terhitung
+/// dan lirik mendahului lagu. Bila timeline dari pemutar tidak berubah, pakai jangkar sendiri:
+/// posisi dibekukan saat jeda dan dihitung lagi dari "sekarang" saat lanjut.
+/// `raw` = (posisi, waktu) terakhir dari pemutar.
+fn anchor(state: &mut MediaState, previous: &MediaState, raw: &mut (i64, i64), now: i64) {
+    let fresh = (state.position, state.updated);
+    let same_track = previous.active && state.title == previous.title && state.artist == previous.artist && state.source == previous.source;
+    if fresh != *raw || !same_track {
+        *raw = fresh;
+        if state.updated <= 0 {
+            state.updated = now; // Pemutar tanpa waktu laporan: anggap posisi berlaku sekarang.
+        }
+        return;
+    }
+    state.position = previous.position;
+    state.updated = previous.updated;
+    if state.playing != previous.playing {
+        if previous.playing && previous.updated > 0 && now > previous.updated {
+            state.position = (previous.position + now - previous.updated).min(state.end.max(previous.position));
+        }
+        state.updated = now;
+    }
 }
 
 pub fn spawn(hwnd: isize, msg: u32, shared: Arc<Mutex<MediaState>>) -> Sender<Command> {
@@ -113,6 +147,7 @@ pub fn spawn(hwnd: isize, msg: u32, shared: Arc<Mutex<MediaState>>) -> Sender<Co
         let mut cover_tries = 0u32;
         let mut next_cover_id = 0u64;
         let mut manual: Option<String> = None;
+        let mut raw = (0i64, 0i64);
         loop {
             match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(Command::Select(id)) => manual = id,
@@ -145,6 +180,9 @@ pub fn spawn(hwnd: isize, msg: u32, shared: Arc<Mutex<MediaState>>) -> Sender<Co
                     MediaState::default()
                 }
             };
+            if state.active {
+                anchor(&mut state, &previous, &mut raw, crate::now_ticks());
+            }
             state.manual = manual.clone();
             if let Some(sessions) = manager.as_ref().and_then(|m| m.GetSessions().ok()) {
                 state.sessions = sessions
@@ -268,4 +306,34 @@ fn friendly_source(id: &str) -> String {
         return id.trim_end_matches(".exe").to_string();
     };
     name.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn song(playing: bool, position: i64, updated: i64) -> MediaState {
+        MediaState { active: true, title: "A".into(), playing, end: 3_000_000_000, position, updated, ..Default::default() }
+    }
+
+    #[test]
+    fn pause_and_resume_without_timeline_update_stays_in_sync() {
+        let sec = 10_000_000;
+        let mut raw = (0, 0);
+        // Mulai main di 10 dtk, dilaporkan pada t=100.
+        let mut playing = song(true, 10 * sec, 100 * sec);
+        anchor(&mut playing, &MediaState::default(), &mut raw, 100 * sec);
+        // Dijeda di t=105 tanpa timeline baru: posisi beku di 15 dtk.
+        let mut paused = song(false, 10 * sec, 100 * sec);
+        anchor(&mut paused, &playing, &mut raw, 105 * sec);
+        assert_eq!(paused.elapsed_secs(200 * sec), 15.0);
+        // Dilanjutkan di t=200, pemutar tetap tidak memperbarui: lanjut dari 15 dtk, bukan 110.
+        let mut resumed = song(true, 10 * sec, 100 * sec);
+        anchor(&mut resumed, &paused, &mut raw, 200 * sec);
+        assert_eq!(resumed.elapsed_secs(202 * sec), 17.0);
+        // Timeline baru dari pemutar selalu dipercaya.
+        let mut seek = song(true, 60 * sec, 203 * sec);
+        anchor(&mut seek, &resumed, &mut raw, 203 * sec);
+        assert_eq!(seek.elapsed_secs(203 * sec), 60.0);
+    }
 }
