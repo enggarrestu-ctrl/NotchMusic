@@ -56,7 +56,10 @@ impl MediaState {
         if self.playing && self.updated > 0 && now > self.updated {
             position += now - self.updated;
         }
-        position.clamp(0, (self.end - self.start).max(0)) as f64 / 1e7
+        let position = position.max(0);
+        // Tanpa durasi (Firefox/Zen) tidak ada batas atas.
+        let position = if self.end > self.start { position.min(self.end - self.start) } else { position };
+        position as f64 / 1e7
     }
 
     fn same_as(&self, other: &MediaState) -> bool {
@@ -116,12 +119,17 @@ fn is_playing(session: &Session) -> bool {
 /// dan lirik mendahului lagu. Bila timeline dari pemutar tidak berubah, pakai jangkar sendiri:
 /// posisi dibekukan saat jeda dan dihitung lagi dari "sekarang" saat lanjut.
 /// `raw` = (posisi, waktu) terakhir dari pemutar.
+/// Firefox/Zen tidak melaporkan timeline sama sekali (durasi 0): jam sendiri mulai dari 0 saat judul baru tiba.
 fn anchor(state: &mut MediaState, previous: &MediaState, raw: &mut (i64, i64), now: i64) {
     let fresh = (state.position, state.updated);
+    let timeline = state.end > state.start;
     let same_track = previous.active && state.title == previous.title && state.artist == previous.artist && state.source == previous.source;
-    if fresh != *raw || !same_track {
+    if (fresh != *raw && timeline) || !same_track {
         *raw = fresh;
-        if state.updated <= 0 {
+        if !timeline {
+            state.position = state.start;
+            state.updated = now;
+        } else if state.updated <= 0 {
             state.updated = now; // Pemutar tanpa waktu laporan: anggap posisi berlaku sekarang.
         }
         return;
@@ -130,7 +138,8 @@ fn anchor(state: &mut MediaState, previous: &MediaState, raw: &mut (i64, i64), n
     state.updated = previous.updated;
     if state.playing != previous.playing {
         if previous.playing && previous.updated > 0 && now > previous.updated {
-            state.position = (previous.position + now - previous.updated).min(state.end.max(previous.position));
+            let position = previous.position + now - previous.updated;
+            state.position = if timeline { position.min(state.end.max(previous.position)) } else { position };
         }
         state.updated = now;
     }
@@ -300,6 +309,8 @@ fn friendly_source(id: &str) -> String {
         "Firefox"
     } else if value.contains("youtube") {
         "YouTube / YouTube Music"
+    } else if id.len() == 16 && id.chars().all(|c| c.is_ascii_hexdigit()) {
+        "Firefox / Zen" // AUMID Firefox dan turunannya berupa hash 16 heksa.
     } else if id.trim().is_empty() {
         "Pemutar media"
     } else {
@@ -335,5 +346,21 @@ mod tests {
         let mut seek = song(true, 60 * sec, 203 * sec);
         anchor(&mut seek, &resumed, &mut raw, 203 * sec);
         assert_eq!(seek.elapsed_secs(203 * sec), 60.0);
+    }
+
+    #[test]
+    fn player_without_timeline_gets_own_clock() {
+        let sec = 10_000_000;
+        let mut raw = (0, 0);
+        let bare = |playing: bool, updated: i64| MediaState { active: true, title: "A".into(), playing, updated, ..Default::default() };
+        let mut start = bare(true, 1);
+        anchor(&mut start, &MediaState::default(), &mut raw, 100 * sec);
+        assert_eq!(start.elapsed_secs(130 * sec), 30.0);
+        // Waktu laporan berubah tapi tetap tanpa timeline: jam sendiri tidak di-reset.
+        let mut paused = bare(false, 2);
+        anchor(&mut paused, &start, &mut raw, 140 * sec);
+        let mut resumed = bare(true, 3);
+        anchor(&mut resumed, &paused, &mut raw, 200 * sec);
+        assert_eq!(resumed.elapsed_secs(205 * sec), 45.0);
     }
 }
