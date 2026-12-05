@@ -41,6 +41,8 @@ pub struct Lyrics {
     pub source: String,
     /// Koreksi waktu (detik): positif = lirik muncul lebih lambat.
     pub offset: f64,
+    /// Durasi lagu menurut sumber lirik (0 = tidak tahu); cadangan bila pemutar tidak memberi durasi.
+    pub duration: f64,
 }
 
 /// Jenis lirik, sama dengan pilihan di jendela lirik NotchMusic.
@@ -205,7 +207,16 @@ fn resolve(request: &Request) -> State {
     }
     let identity = identity(&request.title, &request.artist, &request.album);
     if !request.refresh {
-        if let Some(lyrics) = cache_read(&identity) {
+        if let Some(mut lyrics) = cache_read(&identity) {
+            // Lirik tersimpan versi lama tanpa durasi + pemutar tanpa durasi (Firefox/Zen): cari durasinya
+            // sekali untuk garis progres. -1 = sudah dicoba, tidak dicari lagi.
+            if lyrics.duration == 0.0 && request.duration <= 0.0 && !request.offline {
+                lyrics.duration = search_choices(&request.title, &request.artist, &request.album, 0.0, true, request.mode)
+                    .ok()
+                    .and_then(|c| c.into_iter().find(|c| c.automatic))
+                    .map_or(-1.0, |c| c.lyrics.duration);
+                cache_write(&identity, &lyrics);
+            }
             return State::Found(Arc::new(lyrics));
         }
     }
@@ -615,6 +626,12 @@ fn auto_choice(choices: &[Candidate]) -> Option<&Candidate> {
 }
 
 fn to_lyrics(record: &Record) -> Option<Lyrics> {
+    let mut lyrics = to_lyrics_body(record)?;
+    lyrics.duration = record.duration;
+    Some(lyrics)
+}
+
+fn to_lyrics_body(record: &Record) -> Option<Lyrics> {
     let source = record.source.to_string();
     if let Some(lines) = record.lines.clone().filter(|l| !l.is_empty()) {
         return Some(Lyrics { lines, source, ..Default::default() });
@@ -1229,6 +1246,7 @@ fn cache_parse(value: &Value) -> Option<Lyrics> {
         instrumental: value.get("instrumental").and_then(Value::as_bool).unwrap_or(false),
         source: if source.ends_with("tersimpan") { source.to_string() } else { format!("{source} · tersimpan") },
         offset: value.get("offset").and_then(Value::as_f64).filter(|o| o.abs() <= 600.0).unwrap_or(0.0),
+        duration: value.get("duration").and_then(Value::as_f64).filter(|d| (-1.0..=7200.0).contains(d)).unwrap_or(0.0),
     })
 }
 
@@ -1245,6 +1263,7 @@ fn cache_write(identity: &str, lyrics: &Lyrics) {
         "source": lyrics.source,
         "instrumental": lyrics.instrumental,
         "offset": lyrics.offset,
+        "duration": lyrics.duration,
         "lines": lyrics.lines.iter().map(|l| json!([l.seconds, l.text])).collect::<Vec<_>>(),
         "plain": lyrics.plain,
     });

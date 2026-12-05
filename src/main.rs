@@ -445,7 +445,16 @@ impl App {
     }
 
     fn render(&mut self) {
-        let media = self.media.lock().unwrap().clone();
+        let mut media = self.media.lock().unwrap().clone();
+        if media.active && media.end <= media.start {
+            // Firefox/Zen tidak memberi durasi: garis progres memakai durasi dari lirik yang ditemukan.
+            let shared = self.lyrics.lock().unwrap();
+            if let lyrics::State::Found(found) = &shared.state {
+                if shared.key == track_key(&media) && found.duration > 0.0 {
+                    media.end = media.start + (found.duration * 1e7) as i64;
+                }
+            }
+        }
         let speed = *self.speed.lock().unwrap();
         let time = unsafe { GetLocalTime() };
         let clock = format!("{:02}:{:02}", time.wHour, time.wMinute);
