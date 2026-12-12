@@ -1453,7 +1453,7 @@ impl Gfx {
             let due = f.due == Some(minute);
             let card = D2D1_ROUNDED_RECT { rect: rect(left, top, right, bottom), radiusX: 12.0, radiusY: 12.0 };
             rt.FillRoundedRectangle(&card, &self.brush(if due { theme.accent } else { theme.surface }, alpha)?);
-            // Bagian jam/menit yang disorot: klik = maju, gulir = naik/turun.
+            // Bagian jam/menit yang disorot: gulir = naik/turun.
             let half = match v.hover {
                 Hit::FeedHour(h) if h == i => Some(rect(left + 4.0, top + 4.0, mid, bottom - 4.0)),
                 Hit::FeedMinute(h) if h == i => Some(rect(mid, top + 4.0, right - 4.0, bottom - 4.0)),

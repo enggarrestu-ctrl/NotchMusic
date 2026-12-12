@@ -61,7 +61,7 @@ const WM_LYRICS: u32 = WM_APP + 4;
 const WM_LYRIC_CHOICES: u32 = WM_APP + 5;
 const WM_NOTICE: u32 = WM_APP + 7;
 const WM_ADD_GAME: u32 = WM_APP + 8;
-const FEED_HINT: &str = "Klik jam/menit untuk maju · gulir untuk naik/turun · × hapus";
+const FEED_HINT: &str = "Gulir mouse di jam/menit untuk mengubah · × hapus";
 const GAME_HINT: &str = "Klik buka · seret untuk pindah · + tambah · klik kanan hapus";
 const NOTICE_SECONDS: f32 = 5.0;
 // Tidak tersedia di modul WindowsAndMessaging crate windows.
@@ -1651,14 +1651,8 @@ impl App {
                 }
                 return;
             }
-            Hit::FeedHour(i) => {
-                self.shift_feed(i, 60);
-                return;
-            }
-            Hit::FeedMinute(i) => {
-                self.shift_feed(i, 1);
-                return;
-            }
+            // Jam/menit diubah dengan gulir mouse saja (lihat WM_MOUSEWHEEL); klik tidak mengubah apa pun.
+            Hit::FeedHour(_) | Hit::FeedMinute(_) => return,
             Hit::FeedDelete(i) => {
                 if i < self.feed_times.len() {
                     self.feed_times.remove(i);
