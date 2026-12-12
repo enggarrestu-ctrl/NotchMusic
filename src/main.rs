@@ -1656,7 +1656,7 @@ impl App {
                 return;
             }
             Hit::FeedMinute(i) => {
-                self.shift_feed(i, 5);
+                self.shift_feed(i, 1);
                 return;
             }
             Hit::FeedDelete(i) => {
@@ -1924,8 +1924,8 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
                     if app.t > 0.95 && app.page == draw::PAGE_CLIPBOARD {
                         app.scroll_by(-delta / 120.0 * draw::CLIP_ROW_H);
                     } else if let Hit::FeedHour(i) | Hit::FeedMinute(i) = app.hover {
-                        // Gulir di jam/menit kartu makan: naik/turun 1 jam atau 5 menit.
-                        let step = if matches!(app.hover, Hit::FeedHour(_)) { 60 } else { 5 };
+                        // Gulir di jam/menit kartu makan: naik/turun 1 jam atau 1 menit.
+                        let step = if matches!(app.hover, Hit::FeedHour(_)) { 60 } else { 1 };
                         app.shift_feed(i, if delta > 0.0 { step } else { -step });
                     } else if let Some(scroll) = app.city_picker {
                         app.city_picker = Some((scroll - delta / 120.0 * draw::PICKER_ROW_H * 2.0).clamp(0.0, draw::PICKER_MAX_SCROLL));
