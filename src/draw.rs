@@ -123,13 +123,69 @@ pub enum Hit {
     GameScan,
     GameTile(usize),
     GameAdd,
+    FeedAdd,
+    FeedHour(usize),
+    FeedMinute(usize),
+    FeedDelete(usize),
+    FeedDone,
 }
 
 pub const PAGE_MUSIC: usize = 0;
 pub const PAGE_CLIPBOARD: usize = 1;
 pub const PAGE_GAME: usize = 2;
 pub const PAGE_PRAYER: usize = 3;
-pub const PAGE_COUNT: usize = 4;
+pub const PAGE_FEED: usize = 4;
+pub const PAGE_COUNT: usize = 5;
+
+/// Halaman jadwal makan sugar glider (lihat feed.rs).
+pub struct FeedView<'a> {
+    pub times: &'a [u16],
+    /// Jam makan yang sedang diingatkan (belum ditandai sudah).
+    pub due: Option<u16>,
+    pub status: &'a str,
+}
+
+// Halaman makan: judul + "+ Jam" 22 | kartu jam 54 | tombol "Sudah dikasih makan" / status.
+const FEED_ROW_Y: f32 = 72.0;
+const FEED_CARD_W: f32 = 112.0;
+const FEED_CARD_H: f32 = 54.0;
+const FEED_GAP: f32 = 12.0;
+const FEED_DONE: (f32, f32, f32, f32) = (PAGE_LEFT + 111.0, 110.0, PAGE_RIGHT - 111.0, 136.0);
+
+fn feed_card_left(i: usize) -> f32 {
+    PAGE_LEFT + i as f32 * (FEED_CARD_W + FEED_GAP)
+}
+
+/// Tanda hapus di pojok kanan atas kartu.
+fn feed_delete_center(i: usize) -> (f32, f32) {
+    (feed_card_left(i) + FEED_CARD_W - 11.0, FEED_ROW_Y - FEED_CARD_H / 2.0 + 11.0)
+}
+
+fn feed_hit(count: usize, due: bool, x: f32, y: f32) -> Hit {
+    let (l, r) = GAME_SCAN;
+    if count < crate::feed::MAX && x >= l && x <= r && (y - CLIP_HEADER_Y).abs() <= 10.0 {
+        return Hit::FeedAdd;
+    }
+    let (dl, dt, dr, db) = FEED_DONE;
+    if due && x >= dl && x <= dr && y >= dt && y <= db {
+        return Hit::FeedDone;
+    }
+    if (y - FEED_ROW_Y).abs() > FEED_CARD_H / 2.0 {
+        return Hit::None;
+    }
+    for i in 0..count {
+        let left = feed_card_left(i);
+        if x < left || x > left + FEED_CARD_W {
+            continue;
+        }
+        let (cx, cy) = feed_delete_center(i);
+        if near(x, y, cx, cy, 9.0) {
+            return Hit::FeedDelete(i);
+        }
+        return if x < left + FEED_CARD_W / 2.0 { Hit::FeedHour(i) } else { Hit::FeedMinute(i) };
+    }
+    Hit::None
+}
 
 /// Halaman game: ikon game (kunci untuk cache ikon), kotak "+", status, dan penanda seret.
 pub struct GameView<'a> {
@@ -221,6 +277,7 @@ pub struct View<'a> {
     pub transition: Option<(usize, f32, f32)>,
     pub prayer: PrayerView<'a>,
     pub games: GameView<'a>,
+    pub feed: FeedView<'a>,
     /// Pengingat singkat di notch kecil (mis. waktu salat), menggantikan jam/lirik.
     pub notice: Option<&'a str>,
     /// Panah halaman tampil hanya bila ada lebih dari satu halaman aktif.
@@ -367,7 +424,9 @@ pub struct ClipHit<'a> {
     pub scroll: f32,
 }
 
-pub fn hit_test(t: f32, page: usize, media: &MediaState, track: (f32, f32), clip: &ClipHit, picker: Option<f32>, games: usize, x: f32, y: f32) -> Hit {
+/// `feed`: jumlah jadwal makan dan apakah pengingatnya sedang aktif.
+#[allow(clippy::too_many_arguments)]
+pub fn hit_test(t: f32, page: usize, media: &MediaState, track: (f32, f32), clip: &ClipHit, picker: Option<f32>, games: usize, feed: (usize, bool), x: f32, y: f32) -> Hit {
     if t < 0.95 {
         return Hit::None;
     }
@@ -379,6 +438,9 @@ pub fn hit_test(t: f32, page: usize, media: &MediaState, track: (f32, f32), clip
     }
     if page == PAGE_CLIPBOARD {
         return clip_hit(clip, x, y);
+    }
+    if page == PAGE_FEED {
+        return feed_hit(feed.0, feed.1, x, y);
     }
     if page == PAGE_GAME {
         let (l, r) = GAME_SCAN;
@@ -491,6 +553,7 @@ struct Formats {
     card_name: IDWriteTextFormat,
     card_time: IDWriteTextFormat,
     card_note: IDWriteTextFormat,
+    feed_time: IDWriteTextFormat,
 }
 
 /// Ikon dari MainWindow.xaml, semuanya di bidang 20 x 20.
@@ -589,6 +652,7 @@ impl Gfx {
                 card_name: format(&dwrite, 13.0, semi, DWRITE_TEXT_ALIGNMENT_LEADING, false, false)?,
                 card_time: format(&dwrite, 22.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false, false)?,
                 card_note: format(&dwrite, 11.0, semi, DWRITE_TEXT_ALIGNMENT_LEADING, false, false)?,
+                feed_time: format(&dwrite, 22.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, false, false)?,
             };
             let icons = Icons {
                 logo: logo_geometry(&factory)?,
@@ -858,6 +922,8 @@ impl Gfx {
                     self.paint_prayer(v, page_alpha, shifted)?;
                 } else if page == PAGE_GAME {
                     self.paint_games(v, page_alpha)?;
+                } else if page == PAGE_FEED {
+                    self.paint_feed(v, page_alpha)?;
                 } else {
                     self.paint_music(v, page_alpha, elapsed, duration, fraction, shifted)?;
                 }
@@ -1363,6 +1429,63 @@ impl Gfx {
 
     /// Halaman game: ikon seperti shortcut Desktop (nama cukup di status), kotak "+" bergaris putus-putus,
     /// tombol Scan di kanan atas, dan garis penanda saat ikon diseret.
+    unsafe fn paint_feed(&self, v: &View, alpha: f32) -> Result<()> {
+        let rt = self.target.clone();
+        let theme = v.theme;
+        let f = &v.feed;
+        let white = self.brush(TEXT, alpha)?;
+        self.text("Makan Sugar Glider", &self.formats.clip_title, rect(PAGE_LEFT, 8.0, PAGE_LEFT + 250.0, 30.0), &white);
+        if f.times.len() < crate::feed::MAX {
+            let (l, r) = GAME_SCAN;
+            let hover = v.hover == Hit::FeedAdd;
+            let pill = D2D1_ROUNDED_RECT { rect: rect(l, CLIP_HEADER_Y - 10.0, r, CLIP_HEADER_Y + 10.0), radiusX: 10.0, radiusY: 10.0 };
+            rt.FillRoundedRectangle(&pill, &self.brush(if hover { theme.accent } else { theme.surface }, alpha)?);
+            self.text("+ Jam", &self.formats.chip, pill.rect, &self.brush(if hover { theme.ink } else { TEXT }, alpha)?);
+        }
+        if f.times.is_empty() {
+            let area = rect(PAGE_LEFT, FEED_ROW_Y - 12.0, PAGE_RIGHT, FEED_ROW_Y + 12.0);
+            self.text("Belum ada jadwal. Tekan + Jam untuk menambah.", &self.formats.note_center, area, &self.brush(TEXT, alpha * 0.8)?);
+        }
+        let (top, bottom) = (FEED_ROW_Y - FEED_CARD_H / 2.0, FEED_ROW_Y + FEED_CARD_H / 2.0);
+        for (i, &minute) in f.times.iter().enumerate() {
+            let left = feed_card_left(i);
+            let (right, mid) = (left + FEED_CARD_W, left + FEED_CARD_W / 2.0);
+            let due = f.due == Some(minute);
+            let card = D2D1_ROUNDED_RECT { rect: rect(left, top, right, bottom), radiusX: 12.0, radiusY: 12.0 };
+            rt.FillRoundedRectangle(&card, &self.brush(if due { theme.accent } else { theme.surface }, alpha)?);
+            // Bagian jam/menit yang disorot: klik = maju, gulir = naik/turun.
+            let half = match v.hover {
+                Hit::FeedHour(h) if h == i => Some(rect(left + 4.0, top + 4.0, mid, bottom - 4.0)),
+                Hit::FeedMinute(h) if h == i => Some(rect(mid, top + 4.0, right - 4.0, bottom - 4.0)),
+                _ => None,
+            };
+            if let Some(area) = half {
+                rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: area, radiusX: 9.0, radiusY: 9.0 }, &self.brush(TEXT, alpha * 0.15)?);
+            }
+            let ink = self.brush(if due { theme.ink } else { TEXT }, alpha)?;
+            let text = crate::feed::label(minute);
+            let (hour, min) = text.split_at(2);
+            self.text(hour, &self.formats.feed_time, rect(left + 6.0, FEED_ROW_Y - 18.0, mid - 4.0, FEED_ROW_Y + 18.0), &ink);
+            self.text(":", &self.formats.feed_time, rect(mid - 8.0, FEED_ROW_Y - 18.0, mid + 8.0, FEED_ROW_Y + 18.0), &ink);
+            self.text(&min[1..], &self.formats.feed_time, rect(mid + 4.0, FEED_ROW_Y - 18.0, right - 6.0, FEED_ROW_Y + 18.0), &ink);
+            // Tanda hapus.
+            let (cx, cy) = feed_delete_center(i);
+            let cross = self.brush(if due { theme.ink } else { TEXT }, alpha * if v.hover == Hit::FeedDelete(i) { 1.0 } else { 0.45 })?;
+            rt.DrawLine(pt(cx - 3.5, cy - 3.5), pt(cx + 3.5, cy + 3.5), &cross, 1.6, &self.round);
+            rt.DrawLine(pt(cx - 3.5, cy + 3.5), pt(cx + 3.5, cy - 3.5), &cross, 1.6, &self.round);
+        }
+        if f.due.is_some() {
+            let (l, t, r, b) = FEED_DONE;
+            let hover = v.hover == Hit::FeedDone;
+            let button = D2D1_ROUNDED_RECT { rect: rect(l, t, r, b), radiusX: 13.0, radiusY: 13.0 };
+            rt.FillRoundedRectangle(&button, &self.brush(theme.accent, alpha * if hover { 1.0 } else { 0.9 })?);
+            self.text("Sudah dikasih makan", &self.formats.lyric, button.rect, &self.brush(theme.ink, alpha)?);
+        } else {
+            self.text(f.status, &self.formats.status, rect(PAGE_LEFT + 12.0, 112.0, PAGE_RIGHT - 12.0, 136.0), &self.brush(TEXT, alpha * 0.8)?);
+        }
+        Ok(())
+    }
+
     unsafe fn paint_games(&mut self, v: &View, alpha: f32) -> Result<()> {
         let rt = self.target.clone();
         let theme = v.theme;
@@ -1918,11 +2041,28 @@ mod tests {
     }
 
     #[test]
+    fn feed_cards_split_hour_minute_delete() {
+        let media = MediaState::default();
+        let clip = ClipHit { ids: &[], total: 0, scroll: 0.0 };
+        let hit = |due, x, y| hit_test(1.0, PAGE_FEED, &media, (0.0, 0.0), &clip, None, 0, (2, due), x, y);
+        let left = feed_card_left(1);
+        assert_eq!(hit(false, left + 20.0, FEED_ROW_Y), Hit::FeedHour(1));
+        assert_eq!(hit(false, left + FEED_CARD_W - 20.0, FEED_ROW_Y + 10.0), Hit::FeedMinute(1));
+        let (cx, cy) = feed_delete_center(0);
+        assert_eq!(hit(false, cx, cy), Hit::FeedDelete(0));
+        assert_eq!(hit(false, feed_card_left(2) + 20.0, FEED_ROW_Y), Hit::None);
+        let done = (FEED_DONE.0 + 10.0, FEED_DONE.1 + 10.0);
+        assert_eq!(hit(false, done.0, done.1), Hit::None);
+        assert_eq!(hit(true, done.0, done.1), Hit::FeedDone);
+        assert_eq!(hit(false, GAME_SCAN.0 + 10.0, CLIP_HEADER_Y), Hit::FeedAdd);
+    }
+
+    #[test]
     fn hit_test_only_works_when_open() {
         let media = MediaState { active: true, end: 2_000_000_000, ..Default::default() };
         let track = seek_track(30.0, 30.0);
         let clip = ClipHit { ids: &[], total: 0, scroll: 0.0 };
-        let hit = |t, x, y| hit_test(t, PAGE_MUSIC, &media, track, &clip, None, 0, x, y);
+        let hit = |t, x, y| hit_test(t, PAGE_MUSIC, &media, track, &clip, None, 0, (0, false), x, y);
         assert_eq!(hit(0.5, CONTROLS_X, ROW_BUTTONS_Y), Hit::None);
         assert_eq!(hit(1.0, CONTROLS_X, ROW_BUTTONS_Y), Hit::PlayPause);
         assert_eq!(hit(1.0, PREVIOUS_X, ROW_BUTTONS_Y), Hit::Previous);
@@ -1939,7 +2079,7 @@ mod tests {
         let right = clip_list_right(ids.len());
         let (_, copy_x, delete_x) = clip_columns(right);
         let y = CLIP_LIST_TOP + CLIP_ROW_H / 2.0;
-        let hit = |x, y| hit_test(1.0, PAGE_CLIPBOARD, &media, (0.0, 0.0), &clip, None, 0, x, y);
+        let hit = |x, y| hit_test(1.0, PAGE_CLIPBOARD, &media, (0.0, 0.0), &clip, None, 0, (0, false), x, y);
         assert_eq!(hit(copy_x, y), Hit::ClipCopy(11));
         assert_eq!(hit(delete_x, y), Hit::ClipDelete(11));
         assert_eq!(hit(PAGE_LEFT + 20.0, y), Hit::ClipRow(11));

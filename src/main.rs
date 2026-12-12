@@ -7,6 +7,7 @@
 mod clipboard;
 mod desktop;
 mod draw;
+mod feed;
 mod games;
 mod http;
 mod lyrics;
@@ -49,7 +50,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use draw::{ClipHit, ClipRow, ClipView, GameView, Gfx, Hit, LyricView, PrayerView, View, COMPACT_H, COMPACT_W, EXPANDED_H, EXPANDED_W, THEMES};
+use draw::{ClipHit, ClipRow, ClipView, FeedView, GameView, Gfx, Hit, LyricView, PrayerView, View, COMPACT_H, COMPACT_W, EXPANDED_H, EXPANDED_W, THEMES};
 use media::{Command, MediaState};
 use net::Speed;
 
@@ -60,6 +61,7 @@ const WM_LYRICS: u32 = WM_APP + 4;
 const WM_LYRIC_CHOICES: u32 = WM_APP + 5;
 const WM_NOTICE: u32 = WM_APP + 7;
 const WM_ADD_GAME: u32 = WM_APP + 8;
+const FEED_HINT: &str = "Klik jam/menit untuk maju · gulir untuk naik/turun · × hapus";
 const GAME_HINT: &str = "Klik buka · seret untuk pindah · + tambah · klik kanan hapus";
 const NOTICE_SECONDS: f32 = 5.0;
 // Tidak tersedia di modul WindowsAndMessaging crate windows.
@@ -136,6 +138,11 @@ struct App {
     game_keys: Vec<String>,
     games: Vec<games::Game>,
     game_status: String,
+    /// Jadwal makan sugar glider (menit sejak tengah malam), pengingat aktif, menit terakhir dicek, status.
+    feed_times: Vec<u16>,
+    feed_due: Option<u16>,
+    feed_minute: i64,
+    feed_status: String,
     games_enabled: bool,
     game_press: Option<(usize, POINT)>,
     /// Slider lagu sedang diseret (pecahan 0..1), lalu ditahan setelah dilepas sampai pemutar melapor
@@ -309,6 +316,10 @@ fn main() -> Result<()> {
             game_keys: games::load_keys(),
             games: Vec::new(),
             game_status: GAME_HINT.into(),
+            feed_times: load_feed(),
+            feed_due: None,
+            feed_minute: -1,
+            feed_status: FEED_HINT.into(),
             games_enabled: read_setting("GamesEnabled") != Some(0),
             game_press: None,
             seek_drag: None,
@@ -472,7 +483,8 @@ impl App {
 
         // Notch kecil melebar mengikuti panjang baris lirik (MusicMinWidth + CompactChrome) atau pengingat.
         let compact_line = lines.compact.as_deref();
-        let notice = self.notice.as_ref().map(|(text, _)| text.clone());
+        // Pengingat makan tetap tampil (tanpa batas waktu) sampai "Sudah dikasih makan".
+        let notice = self.feed_due.map(feed::message).or_else(|| self.notice.as_ref().map(|(text, _)| text.clone()));
         self.compact_target = match (&notice, compact_line) {
             _ if self.line_mode => (draw::LINE_W, draw::LINE_H), // Lirik/pengingat tidak ditampilkan.
             (Some(text), _) => ((self.gfx.compact_lyric_width(text) + 32.0 * 2.0 + 6.0).clamp(COMPACT_W, EXPANDED_W), draw::MUSIC_H),
@@ -562,6 +574,7 @@ impl App {
                 drop: self.game_drag.and_then(|(_, drop)| drop),
                 dragging: self.game_drag.map(|(from, _)| from),
             },
+            feed: FeedView { times: &self.feed_times, due: self.feed_due, status: &self.feed_status },
             notice: notice.as_deref(),
             arrows: self.pages().len() > 1,
             bounce: self.bounce,
@@ -962,6 +975,11 @@ impl App {
         self.from = self.t;
         self.target = target;
         self.started = Instant::now();
+        if target > 0.5 && self.feed_due.is_some() && self.page != draw::PAGE_FEED {
+            // Pengingat makan aktif: buka langsung di halaman makan (tombol "Sudah dikasih makan").
+            self.page = draw::PAGE_FEED;
+            self.page_transition = None;
+        }
         if target < 0.5 {
             self.search_focused = false;
             self.city_picker = None;
@@ -1011,6 +1029,15 @@ impl App {
         if self.notice.as_ref().is_some_and(|(_, shown)| shown.elapsed().as_secs_f32() >= NOTICE_SECONDS) {
             self.notice = None;
         }
+        let time = unsafe { GetLocalTime() };
+        let feed_minute = time.wDay as i64 * 1440 + time.wHour as i64 * 60 + time.wMinute as i64;
+        if feed_minute != self.feed_minute {
+            self.feed_minute = feed_minute;
+            let now = time.wHour * 60 + time.wMinute;
+            if self.feed_times.contains(&now) {
+                self.feed_due = Some(now);
+            }
+        }
         if !self.prayer_enabled {
             return;
         }
@@ -1042,6 +1069,7 @@ impl App {
         if self.prayer_enabled {
             pages.push(draw::PAGE_PRAYER);
         }
+        pages.push(draw::PAGE_FEED);
         pages
     }
 
@@ -1116,6 +1144,21 @@ impl App {
         self.render();
     }
 
+    fn shift_feed(&mut self, i: usize, delta: i32) {
+        if let Some(minute) = self.feed_times.get_mut(i) {
+            *minute = feed::shift(*minute, delta);
+            self.save_feed();
+        }
+    }
+
+    fn save_feed(&mut self) {
+        write_setting("FeedCount", self.feed_times.len() as u32);
+        for (i, &minute) in self.feed_times.iter().enumerate() {
+            write_setting(&format!("FeedTime{i}"), minute as u32);
+        }
+        self.render();
+    }
+
     fn clipboard_hit(&self) -> (Vec<u64>, usize) {
         let ids = self.history.find(&self.search).iter().map(|item| item.id).collect();
         (ids, self.history.items().len())
@@ -1126,7 +1169,8 @@ impl App {
         let clip = ClipHit { ids: &ids, total, scroll: self.scroll };
         let page = if self.page_transition.is_some() { usize::MAX } else { self.page };
         let y = y - draw::content_dy(self.docked); // Isi panel turun saat mengambang.
-        draw::hit_test(self.t, page, &self.media.lock().unwrap(), self.gfx.track, &clip, self.city_picker, self.games.len(), x, y)
+        let feed = (self.feed_times.len(), self.feed_due.is_some());
+        draw::hit_test(self.t, page, &self.media.lock().unwrap(), self.gfx.track, &clip, self.city_picker, self.games.len(), feed, x, y)
     }
 
     fn scroll_by(&mut self, delta: f32) {
@@ -1600,6 +1644,35 @@ impl App {
                 }
                 return;
             }
+            Hit::FeedAdd => {
+                if self.feed_times.len() < feed::MAX {
+                    self.feed_times.push(feed::next_slot(&self.feed_times));
+                    self.save_feed();
+                }
+                return;
+            }
+            Hit::FeedHour(i) => {
+                self.shift_feed(i, 60);
+                return;
+            }
+            Hit::FeedMinute(i) => {
+                self.shift_feed(i, 5);
+                return;
+            }
+            Hit::FeedDelete(i) => {
+                if i < self.feed_times.len() {
+                    self.feed_times.remove(i);
+                    self.save_feed();
+                }
+                return;
+            }
+            Hit::FeedDone => {
+                let time = unsafe { GetLocalTime() };
+                self.feed_due = None;
+                self.feed_status = format!("Sudah diberi makan pukul {:02}:{:02}.", time.wHour, time.wMinute);
+                self.render();
+                return;
+            }
             Hit::ClipDelete(id) => {
                 if self.history.remove(id) {
                     self.clipboard_sequence = clipboard::sequence();
@@ -1850,6 +1923,10 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
                 with_app(|app| {
                     if app.t > 0.95 && app.page == draw::PAGE_CLIPBOARD {
                         app.scroll_by(-delta / 120.0 * draw::CLIP_ROW_H);
+                    } else if let Hit::FeedHour(i) | Hit::FeedMinute(i) = app.hover {
+                        // Gulir di jam/menit kartu makan: naik/turun 1 jam atau 5 menit.
+                        let step = if matches!(app.hover, Hit::FeedHour(_)) { 60 } else { 5 };
+                        app.shift_feed(i, if delta > 0.0 { step } else { -step });
                     } else if let Some(scroll) = app.city_picker {
                         app.city_picker = Some((scroll - delta / 120.0 * draw::PICKER_ROW_H * 2.0).clamp(0.0, draw::PICKER_MAX_SCROLL));
                         app.render();
@@ -2226,6 +2303,11 @@ fn file_dialog(owner: Option<HWND>, filter: &str, extension: &str, name: &str, s
     }
     let length = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
     Some(std::path::PathBuf::from(String::from_utf16_lossy(&buffer[..length])))
+}
+
+fn load_feed() -> Vec<u16> {
+    let count = (read_setting("FeedCount").unwrap_or(0) as usize).min(feed::MAX);
+    (0..count).filter_map(|i| read_setting(&format!("FeedTime{i}"))).map(|m| m.min(1439) as u16).collect()
 }
 
 fn read_setting(name: &str) -> Option<u32> {
